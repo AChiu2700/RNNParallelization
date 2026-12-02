@@ -120,13 +120,8 @@ void rnn_zero_gradients(RNNGradients *grads, const RNNConfig *cfg) {
     memset(grads->dby, 0, cfg->output_size * sizeof(real));
 }
 
-/* Forward pass over one sequence, fills full hidden trace.
- *
- * h indexed [layer][timestep 0..seq_len][hidden] via rnn_h_off(). h[l][0] is
- * zero init state of layer l. Layer 0 takes raw features, layers above take
- * hidden state from below at same timestep.
- *
- * Logit recomputed from top layer every timestep, only final value kept. */
+/* Forward pass over one sequence, fills hidden trace h[layer][t][unit] via rnn_h_off().
+ * h[l][0] is zero state, layer 0 reads features, layers above read layer below. */
 static void rnn_forward_trace(
     SequentialRNN *rnn,
     const SequenceSample *sample,
@@ -220,15 +215,8 @@ RNNPrediction rnn_accumulate_sequence_gradients(
     pred.loss = -class_weight * (target * RNN_LOG(clipped) + (1.0f - target) * RNN_LOG(1.0f - clipped));
     pred.pred_label = (score >= 0.5f) ? 1 : 0;
 
-    /* BPTT through stack of L layers.
-     *
-     * dh_next[l] gradient into layer l from timestep ti+1 (recurrent)
-     * dh_up[l]   gradient into layer l from layer l+1, same timestep
-     *            (vertical). dh[l][t] is sum of both.
-     * dh_prev[l] gradient handed back to timestep ti-1
-     *
-     * Layers walked top-down inside each timestep, so layer l+1 writes dh_up[l]
-     * before layer l reads it. At L=1 dh_up is never touched. */
+    /* BPTT through L layers, top-down per timestep so dh_up[l] is written before read.
+     * dh_next recurrent from ti+1, dh_up vertical from l+1, dh_prev handed to ti-1. */
     real dh_next[cfg->num_layers * cfg->hidden_size];
     real dh_up[cfg->num_layers * cfg->hidden_size];
     real dh_prev[cfg->num_layers * cfg->hidden_size];
@@ -352,10 +340,7 @@ void apply_normalization(SequenceSample *data, size_t n_samples, const RNNConfig
     }
 }
 
-/*
- * NumPy-compatible MT19937 for seeded sequence-level balancing and
- * training-sequence shuffle. Same seed gives same sequence as NumPy.
- */
+// NumPy-compatible MT19937 for seeded balancing and training shuffle.
 typedef struct {
     uint32_t mt[624];
     int index;

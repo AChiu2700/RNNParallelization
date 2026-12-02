@@ -1,4 +1,4 @@
-#include "RNN_seq_horizontal_multilayer.h"
+#include "RNN_seq_temporal_multilayer.h"
 #include <stdint.h>
 
 static real rand_weight(void) {
@@ -62,6 +62,8 @@ void free_rnn(SequentialRNN *rnn) {
     rnn->Wxh = rnn->Whh = rnn->Why = rnn->bh = rnn->by = NULL;
 }
 
+/* Bounds are layer totals, not L=1 sizes. hidden_size*input_size would merge
+ * layer 0 only and drop every gradient above it. */
 int allocate_gradients(RNNGradients *grads, const RNNConfig *cfg) {
     grads->dWxh = (real *)calloc(rnn_wxh_total(cfg), sizeof(real));
     grads->dWhh = (real *)calloc(rnn_whh_total(cfg), sizeof(real));
@@ -93,22 +95,57 @@ void free_stats(NormalizationStats *stats) {
     stats->mean = stats->std = NULL;
 }
 
-int allocate_horizontal_scratch(HorizontalScratch *scratch, const RNNConfig *cfg) {
-    scratch->h = (real *)calloc(rnn_h_total(cfg), sizeof(real));
-    scratch->dh_cur = (real *)calloc(rnn_bh_total(cfg), sizeof(real));
-    scratch->dh_prev = (real *)calloc(rnn_bh_total(cfg), sizeof(real));
-    scratch->dh_up = (real *)calloc(rnn_bh_total(cfg), sizeof(real));
-    scratch->logit_accum = (real *)calloc(1, sizeof(real));
-    return scratch->h && scratch->dh_cur && scratch->dh_prev && scratch->dh_up && scratch->logit_accum;
+int allocate_temporal_scratch(TemporalScratch *scratch, const RNNConfig *cfg) {
+    size_t cap = cfg->batch_size;
+    scratch->capacity = cap;
+    scratch->H_trace = (real *)calloc(cap * rnn_h_total(cfg), sizeof(real));
+    scratch->dh_carry = (real *)calloc(cap * rnn_bh_total(cfg), sizeof(real));
+    scratch->logit = (real *)calloc(cap, sizeof(real));
+    scratch->score = (real *)calloc(cap, sizeof(real));
+    scratch->loss = (double *)calloc(cap, sizeof(double));
+    scratch->pred_label = (int *)calloc(cap, sizeof(int));
+    return scratch->H_trace && scratch->dh_carry && scratch->logit &&
+           scratch->score && scratch->loss && scratch->pred_label;
 }
 
-void free_horizontal_scratch(HorizontalScratch *scratch) {
-    free(scratch->h);
-    free(scratch->dh_cur);
-    free(scratch->dh_prev);
-    free(scratch->dh_up);
-    free(scratch->logit_accum);
-    scratch->h = scratch->dh_cur = scratch->dh_prev = scratch->dh_up = scratch->logit_accum = NULL;
+void free_temporal_scratch(TemporalScratch *scratch) {
+    free(scratch->H_trace);
+    free(scratch->dh_carry);
+    free(scratch->logit);
+    free(scratch->score);
+    free(scratch->loss);
+    free(scratch->pred_label);
+    scratch->H_trace = scratch->dh_carry = scratch->logit = scratch->score = NULL;
+    scratch->loss = NULL;
+    scratch->pred_label = NULL;
+    scratch->capacity = 0;
+}
+
+void compute_stage_ranges(StageRange *ranges, int num_threads, const RNNConfig *cfg, int *num_stages_out) {
+    int seq_len = (int)cfg->seq_len;
+    int num_stages = num_threads < seq_len ? num_threads : seq_len;
+    if (num_stages < 1) num_stages = 1;
+    // Contiguous, as-even-as-possible split of timesteps across stages: first
+    // (seq_len % num_stages) stages get one extra timestep.
+    int base = seq_len / num_stages;
+    int rem = seq_len % num_stages;
+    size_t lo = 0;
+    for (int s = 0; s < num_stages; s++) {
+        size_t span = (size_t)base + (s < rem ? 1u : 0u);
+        ranges[s].ts_lo = lo;
+        ranges[s].ts_hi = lo + span;
+        lo += span;
+    }
+    *num_stages_out = num_stages;
+}
+
+// dst/src loop bounds are layer totals, see allocate_gradients comment.
+void rnn_add_gradients(RNNGradients *dst, const RNNGradients *src, const RNNConfig *cfg) {
+    for (size_t i = 0; i < rnn_wxh_total(cfg); i++) dst->dWxh[i] += src->dWxh[i];
+    for (size_t i = 0; i < rnn_whh_total(cfg); i++) dst->dWhh[i] += src->dWhh[i];
+    for (size_t i = 0; i < cfg->output_size * cfg->hidden_size; i++) dst->dWhy[i] += src->dWhy[i];
+    for (size_t i = 0; i < rnn_bh_total(cfg); i++) dst->dbh[i] += src->dbh[i];
+    for (size_t i = 0; i < cfg->output_size; i++) dst->dby[i] += src->dby[i];
 }
 
 void rnn_init(SequentialRNN *rnn, const RNNConfig *cfg, unsigned int seed) {
@@ -138,258 +175,190 @@ void rnn_zero_gradients(RNNGradients *grads, const RNNConfig *cfg) {
     memset(grads->dby, 0, cfg->output_size * sizeof(real));
 }
 
-/*
- * One layer's forward step at one timestep, split across hidden dim. Each
- * thread computes h_new[j] for its slice of hidden units, reading full h_prev
- * from last timestep. `in` is raw features at layer 0, else hidden state of
- * layer below at same timestep, so in_size is input_size or hidden_size.
- *
- * No reduction: h_new[j] is dot product owned by one thread, not fan-in like
- * backward. Implicit barrier ending omp for is AllGather. At L>1 it publishes
- * h_new to next timestep of this layer and to layer above at this timestep.
- * One barrier per (timestep, layer), so sync cost scales with L.
- */
-
-static void rnn_layer_step_partitioned(
-    SequentialRNN *rnn,
-    const real *in,
-    size_t in_size,
-    const real *h_prev,
-    real *h_new,
-    size_t layer,
-    const RNNConfig *cfg
-) {
-    const size_t H = cfg->hidden_size;
-    const real *Wxh_l = rnn->Wxh + rnn_wxh_off(cfg, layer);
-    const real *Whh_l = rnn->Whh + rnn_whh_off(cfg, layer);
-    const real *bh_l  = rnn->bh  + rnn_bh_off(cfg, layer);
-
-    #pragma omp for schedule(static)
-    for (size_t j = 0; j < H; j++) {
-        real z = bh_l[j];
-
-        for (size_t k = 0; k < in_size; k++) {
-            z += Wxh_l[j * in_size + k] * in[k];
-        }
-        for (size_t k = 0; k < H; k++) {
-            z += Whh_l[j * H + k] * h_prev[k];
-        }
-
-        h_new[j] = RNN_TANH(z);
-    }
-    // Implicit barrier: h_new fully written before
-    // h_prev next timestep or as input of layer above.
-}
-
-// Full forward sweep, all layers. Every thread of enclosing parallel region
-// runs this; omp for inside splits each layer's hidden units.
-static void rnn_forward_trace_partitioned(
-    SequentialRNN *rnn,
-    const SequenceSample *sample,
-    const RNNConfig *cfg,
-    real *h
-) {
-    #pragma omp single
-    memset(h, 0, rnn_h_total(cfg) * sizeof(real));
-
-    for (size_t t = 0; t < cfg->seq_len; t++) {
-        const real *in = &sample->x[t * cfg->input_size];
-
-        for (size_t l = 0; l < cfg->num_layers; l++) {
-            real *h_new = h + rnn_h_off(cfg, l, t + 1);
-            rnn_layer_step_partitioned(rnn, in, rnn_layer_in_size(cfg, l),
-                                       h + rnn_h_off(cfg, l, t), h_new, l, cfg);
+/* One stage's forward work for one sequence, all L layers over owned timesteps.
+ * Layer handoff stays inside stage, only boundary h comes from stage below.
+ * Per-tick barrier in driver makes it visible before read. */
+static void stage_forward(SequentialRNN *rnn, const real *x, real *h_seq,
+                          size_t ts_lo, size_t ts_hi, const RNNConfig *cfg) {
+    size_t H = cfg->hidden_size, I = cfg->input_size, L = cfg->num_layers;
+    for (size_t t = ts_lo; t < ts_hi; t++) {
+        const real *in = &x[t * I];
+        for (size_t l = 0; l < L; l++) {
+            size_t in_size = (l == 0) ? I : H;
+            const real *Wxh_l = rnn->Wxh + rnn_wxh_off(cfg, l);
+            const real *Whh_l = rnn->Whh + rnn_whh_off(cfg, l);
+            const real *bh_l = rnn->bh + rnn_bh_off(cfg, l);
+            const real *h_prev = h_seq + rnn_h_off(cfg, l, t);
+            real *h_new = h_seq + rnn_h_off(cfg, l, t + 1);
+            for (size_t j = 0; j < H; j++) {
+                real z = bh_l[j];
+                for (size_t k = 0; k < in_size; k++) z += Wxh_l[j * in_size + k] * in[k];
+                for (size_t k = 0; k < H; k++) z += Whh_l[j * H + k] * h_prev[k];
+                h_new[j] = RNN_TANH(z);
+            }
             in = h_new;  // feeds layer above at same timestep
         }
     }
 }
 
-RNNPrediction rnn_forward_sequence(SequentialRNN *rnn, const SequenceSample *sample, const RNNConfig *cfg, HorizontalScratch *scratch) {
-    real *h = scratch->h;
+/* One stage's BPTT for one sequence, owned timesteps reversed, layers top-down, into own buffer g.
+ * dh_next recurrent (seeded from Why or dh_in), dh_up vertical (stage-local).
+ * Lower-boundary dh handed down via dh_out, stage 0 skips it. */
+static void stage_backward(SequentialRNN *rnn, const SequenceSample *sample, real *h_seq,
+                           size_t ts_lo, size_t ts_hi, const RNNConfig *cfg,
+                           real dy_seed, int is_output_stage,
+                           const real *dh_in, real *dh_out, RNNGradients *g) {
+    size_t H = cfg->hidden_size, L = cfg->num_layers;
+    real dh_next[cfg->num_layers * cfg->hidden_size];
+    real dh_up[cfg->num_layers * cfg->hidden_size];
+    real dh_prev[cfg->num_layers * cfg->hidden_size];
 
-    rnn_forward_trace_partitioned(rnn, sample, cfg, h);
-
-    /* Only last timestep's logit used (serial and batch programs overwrite `y`
-     * each step, read after loop). So computed once here with array-section
-     * reduction, not every step. */
-    real *logit_accum = scratch->logit_accum;
-    #pragma omp single
-    logit_accum[0] = 0.0f;
-
-    const real *h_top_final = h + rnn_h_off(cfg, cfg->num_layers - 1, cfg->seq_len);
-
-    #pragma omp for schedule(static) reduction(+:logit_accum[0:1])
-    for (size_t k = 0; k < cfg->hidden_size; k++) {
-        logit_accum[0] += rnn->Why[k] * h_top_final[k];
-    }
-    real logit = rnn->by[0] + logit_accum[0];
-
-    real score = rnn_sigmoid(logit);
-    real target = (real)sample->label;
-    real clipped = RNN_MIN(RNN_MAX(score, cfg->epsilon), 1.0f - cfg->epsilon);
-
-    RNNPrediction pred;
-    pred.pred_score = score;
-    pred.loss = -(target * RNN_LOG(clipped) + (1.0f - target) * RNN_LOG(1.0f - clipped));
-    pred.pred_label = (score >= 0.5f) ? 1 : 0;
-    return pred;
-}
-
-RNNPrediction rnn_accumulate_sequence_gradients(
-    SequentialRNN *rnn,
-    const SequenceSample *sample,
-    const RNNConfig *cfg,
-    real pos_weight,
-    RNNGradients *grads,
-    HorizontalScratch *scratch
-) {
-    real *h = scratch->h;
-
-    rnn_forward_trace_partitioned(rnn, sample, cfg, h);
-
-    real *logit_accum = scratch->logit_accum;
-    #pragma omp single
-    logit_accum[0] = 0.0f;
-
-    const real *h_top_final = h + rnn_h_off(cfg, cfg->num_layers - 1, cfg->seq_len);
-
-    #pragma omp for schedule(static) reduction(+:logit_accum[0:1])
-    for (size_t k = 0; k < cfg->hidden_size; k++) {
-        logit_accum[0] += rnn->Why[k] * h_top_final[k];
-    }
-    real logit = rnn->by[0] + logit_accum[0];
-
-    real score = rnn_sigmoid(logit);
-    real target = (real)sample->label;
-    real clipped = RNN_MIN(RNN_MAX(score, cfg->epsilon), 1.0f - cfg->epsilon);
-    real class_weight = (sample->label == 1) ? pos_weight : 1.0f;
-
-    RNNPrediction pred;
-    pred.pred_score = score;
-    pred.loss = -class_weight * (target * RNN_LOG(clipped) + (1.0f - target) * RNN_LOG(1.0f - clipped));
-    pred.pred_label = (score >= 0.5f) ? 1 : 0;
-
-    /* dy/score/target/class_weight recomputed by every thread from synced state,
-     * so scalars need no sync. Only shared accumulators they feed below do. */
-    real dy = class_weight * (score - target);
-
-    #pragma omp single
-    grads->dby[0] += dy;
-
-    const size_t H = cfg->hidden_size;
-    const size_t L = cfg->num_layers;
-
-    /* dh_cur / dh_prev / dh_up are L*H, one slice per layer:
-     *   dh_cur[l]  gradient into layer l from timestep ti+1 (recurrent)
-     *   dh_up[l]   gradient into layer l from layer l+1, same timestep
-     *              (vertical). Zeroed per timestep, written by layer above,
-     *              read by layer below.
-     *   dh_prev[l] gradient handed back to timestep ti-1
-     * dh[l][t] is sum of recurrent + vertical. */
-    real *dh_cur = scratch->dh_cur;
-
-    #pragma omp single
-    memset(dh_cur, 0, rnn_bh_total(cfg) * sizeof(real));
-
-    // Seed top layer only: loss reaches stack through its final hidden state.
-    #pragma omp for schedule(static)
-    for (size_t k = 0; k < H; k++) {
-        grads->dWhy[k] += dy * h_top_final[k];
-        dh_cur[(L - 1) * H + k] = rnn->Why[k] * dy;
-    }
-
-    for (size_t ti = cfg->seq_len; ti-- > 0;) {
-        real *dh_prev = scratch->dh_prev;
-        real *dh_up = scratch->dh_up;
-
-        #pragma omp single
-        {
-            memset(dh_prev, 0, rnn_bh_total(cfg) * sizeof(real));
-            memset(dh_up, 0, rnn_bh_total(cfg) * sizeof(real));
+    if (is_output_stage) {
+        memset(dh_next, 0, L * H * sizeof(real));
+        g->dby[0] += dy_seed;
+        const real *h_final = h_seq + rnn_h_off(cfg, L - 1, cfg->seq_len);
+        for (size_t k = 0; k < H; k++) {
+            g->dWhy[k] += dy_seed * h_final[k];
+            dh_next[(L - 1) * H + k] = rnn->Why[k] * dy_seed;
         }
+    } else {
+        memcpy(dh_next, dh_in, L * H * sizeof(real));
+    }
 
-        /* Layers walked top-down so layer l+1 writes dh_up[l] before layer l reads
-         * it. Every thread derives same layer order from read-only cfg, so all hit
-         * same omp for constructs in same order (needed for orphaned worksharing). */
-        for (size_t li = L; li-- > 0;) {
-            const size_t in_size = rnn_layer_in_size(cfg, li);
+    for (size_t ti = ts_hi; ti-- > ts_lo; ) {
+        memset(dh_prev, 0, L * H * sizeof(real));
+        memset(dh_up, 0, L * H * sizeof(real));
+
+        for (size_t li = L; li-- > 0; ) {
+            const size_t in_size = (li == 0) ? cfg->input_size : H;
             const real *in = (li == 0) ? &sample->x[ti * cfg->input_size]
-                                       : h + rnn_h_off(cfg, li - 1, ti + 1);
+                                       : h_seq + rnn_h_off(cfg, li - 1, ti + 1);
             const real *Wxh_l = rnn->Wxh + rnn_wxh_off(cfg, li);
             const real *Whh_l = rnn->Whh + rnn_whh_off(cfg, li);
-            real *dWxh_l = grads->dWxh + rnn_wxh_off(cfg, li);
-            real *dWhh_l = grads->dWhh + rnn_whh_off(cfg, li);
-            real *dbh_l  = grads->dbh  + rnn_bh_off(cfg, li);
-            const real *h_cur = h + rnn_h_off(cfg, li, ti + 1);
-            const real *h_old = h + rnn_h_off(cfg, li, ti);
-            real *dh_cur_l  = dh_cur  + li * H;
-            real *dh_up_l   = dh_up   + li * H;
-            real *dh_prev_l = dh_prev + li * H;
-            // Where layer deposits vertical gradient for layer below. Unused at layer 0.
-            real *dh_down_l = (li > 0) ? dh_up + (li - 1) * H : NULL;
+            real *dWxh_l = g->dWxh + rnn_wxh_off(cfg, li);
+            real *dWhh_l = g->dWhh + rnn_whh_off(cfg, li);
+            real *dbh_l = g->dbh + rnn_bh_off(cfg, li);
+            const real *h_cur = h_seq + rnn_h_off(cfg, li, ti + 1);
+            const real *h_old = h_seq + rnn_h_off(cfg, li, ti);
+            // Where layer deposits vertical gradient for layer below. NULL at layer 0.
+            real *dh_down = (li > 0) ? &dh_up[(li - 1) * H] : NULL;
 
-            /*
-             * Two AllReduces per (timestep, layer) at L>1:
-             *
-             *   dh_prev_l[j] = sum over k of Whh[k,j] * dz[k]   (recurrent)
-             *   dh_down_l[i] = sum over k of Wxh[k,i] * dz[k]   (vertical)
-             *
-             * Both are cross-thread fan-ins: every k a thread owns feeds every j and i,
-             * so no static split of k makes them disjoint. Vertical one only above layer 0.
-             *
-             * grads->dbh/dWxh/dWhh indexed by k, loop's schedule(static) index, so writes
-             * stay disjoint, no race.
-             *
-             * li == 0 split out, not guarded in loop: layer 0 has nothing below, and
-             * dh_down reduction there would cost every thread O(H) combine per timestep
-             * for unused result.
-             */
-            if (dh_down_l) {
-                #pragma omp for schedule(static) reduction(+:dh_prev_l[0:H]) reduction(+:dh_down_l[0:H])
-                for (size_t k = 0; k < H; k++) {
-                    real dh_k = dh_cur_l[k];
-                    if (li + 1 < L) dh_k += dh_up_l[k];
+            real dh[cfg->hidden_size];
+            for (size_t k = 0; k < H; k++) {
+                dh[k] = dh_next[li * H + k];
+                if (li + 1 < L) dh[k] += dh_up[li * H + k];
+            }
 
-                    real h_tp1 = h_cur[k];
-                    real dz = dh_k * (1.0f - h_tp1 * h_tp1);
-                    dbh_l[k] += dz;
+            for (size_t k = 0; k < H; k++) {
+                real h_tp1 = h_cur[k];
+                real dz = dh[k] * (1.0f - h_tp1 * h_tp1);
+                dbh_l[k] += dz;
 
+                if (dh_down) {
                     for (size_t i = 0; i < in_size; i++) {
                         dWxh_l[k * in_size + i] += dz * in[i];
-                        dh_down_l[i] += Wxh_l[k * in_size + i] * dz;
+                        dh_down[i] += Wxh_l[k * in_size + i] * dz;
                     }
-                    for (size_t j = 0; j < H; j++) {
-                        dWhh_l[k * H + j] += dz * h_old[j];
-                        dh_prev_l[j] += Whh_l[k * H + j] * dz;
+                } else {
+                    for (size_t i = 0; i < in_size; i++) {
+                        dWxh_l[k * in_size + i] += dz * in[i];
                     }
                 }
-            } else {
-                #pragma omp for schedule(static) reduction(+:dh_prev_l[0:H])
-                for (size_t k = 0; k < H; k++) {
-                    real dh_k = dh_cur_l[k];
-                    if (li + 1 < L) dh_k += dh_up_l[k];
 
-                    real h_tp1 = h_cur[k];
-                    real dz = dh_k * (1.0f - h_tp1 * h_tp1);
-                    dbh_l[k] += dz;
-
-                    for (size_t i = 0; i < in_size; i++) {
-                        dWxh_l[k * in_size + i] += dz * in[i];
-                    }
-                    for (size_t j = 0; j < H; j++) {
-                        dWhh_l[k * H + j] += dz * h_old[j];
-                        dh_prev_l[j] += Whh_l[k * H + j] * dz;
-                    }
+                for (size_t j = 0; j < H; j++) {
+                    dWhh_l[k * H + j] += dz * h_old[j];
+                    dh_prev[li * H + j] += Whh_l[k * H + j] * dz;
                 }
             }
         }
 
-        #pragma omp single
-        { real *tmp = scratch->dh_cur; scratch->dh_cur = scratch->dh_prev; scratch->dh_prev = tmp; }
-        dh_cur = scratch->dh_cur;  // refresh local alias to post-swap shared buffer
+        memcpy(dh_next, dh_prev, L * H * sizeof(real));
     }
 
-    return pred;
+    // dh_next holds per-layer dh at ts_lo boundary; hand it down. Stage 0's
+    // lower boundary is zero init state, never read.
+    if (ts_lo > 0) {
+        memcpy(dh_out, dh_next, L * H * sizeof(real));
+    }
+}
+
+/* Forward wavefront, at tick k stage tid works sequence k - tid.
+ * One barrier per tick publishes boundary h, batch_count + num_stages - 1 ticks. */
+void rnn_pipeline_forward_batch(SequentialRNN *rnn, const SequenceSample *batch, int batch_count,
+                                const RNNConfig *cfg, real pos_weight, int weighted_loss,
+                                const StageRange *ranges, int num_stages,
+                                int tid, TemporalScratch *scratch) {
+    size_t H = cfg->hidden_size, L = cfg->num_layers;
+    size_t trace_stride = rnn_h_total(cfg);
+    int total_ticks = batch_count + num_stages - 1;
+    int is_stage = (tid < num_stages);
+    size_t ts_lo = is_stage ? ranges[tid].ts_lo : 0;
+    size_t ts_hi = is_stage ? ranges[tid].ts_hi : 0;
+    int output_stage = num_stages - 1;
+
+    for (int tick = 0; tick < total_ticks; tick++) {
+        if (is_stage) {
+            int idx = tick - tid;
+            if (idx >= 0 && idx < batch_count) {
+                real *h_seq = &scratch->H_trace[(size_t)idx * trace_stride];
+                /* Zero every layer's t=0 boundary, start of recurrence for all L layers.
+                 * Full-trace memset is simplest way to hit all L non-contiguous t=0 slots. */
+                if (tid == 0) memset(h_seq, 0, trace_stride * sizeof(real));
+                stage_forward(rnn, batch[idx].x, h_seq, ts_lo, ts_hi, cfg);
+                if (tid == output_stage) {
+                    const real *h_final = h_seq + rnn_h_off(cfg, L - 1, cfg->seq_len);
+                    real acc = 0.0f;
+                    for (size_t k = 0; k < H; k++) acc += rnn->Why[k] * h_final[k];
+                    real logit = rnn->by[0] + acc;
+                    real sc = rnn_sigmoid(logit);
+                    real target = (real)batch[idx].label;
+                    real clipped = RNN_MIN(RNN_MAX(sc, cfg->epsilon), 1.0f - cfg->epsilon);
+                    real w = weighted_loss ? ((batch[idx].label == 1) ? pos_weight : 1.0f) : 1.0f;
+                    scratch->logit[idx] = logit;
+                    scratch->score[idx] = sc;
+                    scratch->loss[idx] = -(double)w * (target * RNN_LOG(clipped) + (1.0f - target) * RNN_LOG(1.0f - clipped));
+                    scratch->pred_label[idx] = (sc >= 0.5f) ? 1 : 0;
+                }
+            }
+        }
+        #pragma omp barrier
+    }
+}
+
+/* Backward wavefront reversed, output stage leads, idx = btick - (output_stage - tid).
+ * Barrier per tick publishes handed-down dh. Call after forward_batch on same batch. */
+void rnn_pipeline_backward_batch(SequentialRNN *rnn, const SequenceSample *batch, int batch_count,
+                                 const RNNConfig *cfg, real pos_weight,
+                                 const StageRange *ranges, int num_stages,
+                                 int tid, TemporalScratch *scratch, RNNGradients *stage_grads_tid) {
+    size_t trace_stride = rnn_h_total(cfg);
+    size_t carry_stride = rnn_bh_total(cfg);
+    int total_ticks = batch_count + num_stages - 1;
+    int is_stage = (tid < num_stages);
+    size_t ts_lo = is_stage ? ranges[tid].ts_lo : 0;
+    size_t ts_hi = is_stage ? ranges[tid].ts_hi : 0;
+    int output_stage = num_stages - 1;
+
+    for (int btick = 0; btick < total_ticks; btick++) {
+        if (is_stage) {
+            int idx = btick - (output_stage - tid);
+            if (idx >= 0 && idx < batch_count) {
+                real *h_seq = &scratch->H_trace[(size_t)idx * trace_stride];
+                real *dh_slot = &scratch->dh_carry[(size_t)idx * carry_stride];
+                int is_out = (tid == output_stage);
+                real dy_seed = 0.0f;
+                if (is_out) {
+                    real sc = scratch->score[idx];
+                    real target = (real)batch[idx].label;
+                    real cw = (batch[idx].label == 1) ? pos_weight : 1.0f;
+                    dy_seed = cw * (sc - target);
+                }
+                stage_backward(rnn, &batch[idx], h_seq, ts_lo, ts_hi, cfg,
+                               dy_seed, is_out, dh_slot, dh_slot, stage_grads_tid);
+            }
+        }
+        #pragma omp barrier
+    }
 }
 
 void rnn_apply_gradients(SequentialRNN *rnn, const RNNGradients *grads, const RNNConfig *cfg, int batch_count) {
@@ -447,10 +416,7 @@ void apply_normalization(SequenceSample *data, size_t n_samples, const RNNConfig
     }
 }
 
-/*
- * NumPy-compatible MT19937 for seeded sequence-level balancing and
- * training-sequence shuffle. Same seed gives same sequence as NumPy.
- */
+// NumPy-compatible MT19937 for seeded balancing and training shuffle.
 typedef struct {
     uint32_t mt[624];
     int index;

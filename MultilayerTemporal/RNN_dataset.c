@@ -1,4 +1,4 @@
-#include "RNN_seq_verticle.h"
+#include "RNN_seq_temporal_multilayer.h"
 
 static char *dup_string(const char *s) {
     size_t len = strlen(s);
@@ -35,11 +35,7 @@ static int string_ieq(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
-/*
- * Strict numeric parse: trimmed strtod, fails on trailing garbage, rejects
- * inf/-inf/NaN via |v| > DBL_MAX (NaN compares unordered, so caught too).
- * Skips CIC rows with literal "inf" features.
- */
+// Strict numeric parse, rejects trailing text, inf and NaN (CIC has literal "inf" rows).
 static int parse_double_strict(const char *text, double *out) {
     if (!text) return 0;
     const char *p = text;
@@ -233,10 +229,7 @@ int infer_feature_columns(
     return 1;
 }
 
-/*
- * Unknown text label defaults to positive (attack) and succeeds, so row is
- * kept, not skipped. Unexpected or misspelled labels fall to attack class.
- */
+// Unknown text label counts as attack, so row is kept.
 int encode_label(const char *text, const DatasetSchema *schema, int *label_out) {
     double value;
     if (parse_double_strict(text, &value)) {

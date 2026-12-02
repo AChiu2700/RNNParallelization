@@ -1,5 +1,6 @@
 #include <omp.h>
-#include "RNN_seq_horizontal.h"
+#include "RNN_seq_hiddendim_batch.h"
+#include "RNN_checkpoint.h"
 
 static double safe_div(double num, double den) {
     return (den == 0.0) ? 0.0 : (num / den);
@@ -18,12 +19,16 @@ static void print_usage(const char *prog) {
         "  --positive-value NUM\n"
         "  --seq-len N\n"
         "  --hidden-size N\n"
-        "  --layers 1            (single-layer only; for L>1 use\n"
-        "                        MultilayerHorizontal/rnn_horizontal_multilayer)\n"
+        "  --layers N            (L, number of stacked RNN layers; default 1)\n"
         "  --batch-size N\n"
         "  --epochs N\n"
         "  --max-rows N\n"
-        "  --shuffle 0|1\n");
+        "  --shuffle 0|1\n"
+        "  --sample-frac F       keep a seeded random fraction F (0<F<=1) of the train and test windows\n"
+        "  --sample-seed N       seed for --sample-frac (default: derived from the shuffle seed)\n"
+        "  --ckpt PATH           checkpoint file (weights + progress)\n"
+        "  --ckpt-every N        also save every N batches (default: end of each epoch only)\n"
+        "  --resume              continue from --ckpt PATH\n");
 }
 
 // Strict strtol: whole arg must be consumed. Returns 0 on success.
@@ -54,8 +59,15 @@ static int strict_strtod(const char *s, double *out) {
     return 0;
 }
 
+// Monotonic wall clock, sub-second resolution.
+static double wall_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
 int main(int argc, char **argv) {
-    time_t wall_start = time(NULL);
+    double wall_start = wall_now();
 
     if (argc <= 2) {
         print_usage(argv[0]);
@@ -72,12 +84,22 @@ int main(int argc, char **argv) {
 
     size_t max_rows = DEFAULT_MAX_ROWS;
     int shuffle_train = 1;
+    double sample_frac = 1.0;
+    unsigned int sample_seed = 0;
+    int sample_seed_set = 0;
+    const char *ckpt_path = NULL;
+    size_t ckpt_every = 0;
+    int resume = 0;
 
     for (int i = 3; i < argc; i++) {
         const char *flag = argv[i];
 
         if (strcmp(flag, "--no-header") == 0) {
             schema.has_header = 0;
+            continue;
+        }
+        if (strcmp(flag, "--resume") == 0) {
+            resume = 1;
             continue;
         }
 
@@ -128,18 +150,8 @@ int main(int argc, char **argv) {
             cfg.hidden_size = (size_t)v;
             i++;
         } else if (strcmp(flag, "--layers") == 0) {
-            /* Single-layer program: accepts --layers 1 only; L>1 is error pointing at
-             * multi-layer program. */
             long v;
             if (!val || strict_strtol(val, &v) != 0 || v <= 0) { print_usage(argv[0]); return 1; }
-            if (v != 1) {
-                fprintf(stderr,
-                    "Error: %s is the single-layer hidden-dimension program and supports --layers 1 only "
-                    "(got %ld).\n"
-                    "       For L > 1 use MultilayerHorizontal/rnn_horizontal_multilayer.\n",
-                    argv[0], v);
-                return 1;
-            }
             cfg.num_layers = (size_t)v;
             i++;
         } else if (strcmp(flag, "--batch-size") == 0) {
@@ -162,13 +174,43 @@ int main(int argc, char **argv) {
             if (!val || strict_strtol(val, &v) != 0 || (v != 0 && v != 1)) { print_usage(argv[0]); return 1; }
             shuffle_train = (int)v;
             i++;
+        } else if (strcmp(flag, "--sample-frac") == 0) {
+            char *endp = NULL;
+            double v = val ? strtod(val, &endp) : 0.0;
+            if (!val || *endp != '\0' || !(v > 0.0 && v <= 1.0)) { print_usage(argv[0]); return 1; }
+            sample_frac = v;
+            i++;
+        } else if (strcmp(flag, "--sample-seed") == 0) {
+            long v;
+            if (!val || strict_strtol(val, &v) != 0 || v < 0) { print_usage(argv[0]); return 1; }
+            sample_seed = (unsigned int)v;
+            sample_seed_set = 1;
+            i++;
+        } else if (strcmp(flag, "--ckpt") == 0) {
+            if (!val) { print_usage(argv[0]); return 1; }
+            ckpt_path = val;
+            i++;
+        } else if (strcmp(flag, "--ckpt-every") == 0) {
+            long v;
+            if (!val || strict_strtol(val, &v) != 0 || v < 0) { print_usage(argv[0]); return 1; }
+            ckpt_every = (size_t)v;
+            i++;
         } else {
             print_usage(argv[0]);
             return 1;
         }
     }
 
-    FILE *out = fopen(output_path, "w");
+    if (resume && !ckpt_path) {
+        printf("Error: --resume needs --ckpt PATH.\n");
+        return 1;
+    }
+    if (ckpt_every && !ckpt_path) {
+        printf("Error: --ckpt-every needs --ckpt PATH.\n");
+        return 1;
+    }
+
+    FILE *out = fopen(output_path, resume ? "a" : "w");
     if (!out) {
         printf("Error: could not create output file: %s\n", output_path);
         return 1;
@@ -188,10 +230,10 @@ int main(int argc, char **argv) {
     log_both(out, "Skipped lines: %zu\n", stats.skipped_lines);
     log_both(out, "Input size: %zu\n", cfg.input_size);
     log_both(out, "Sequence length: %zu\n", cfg.seq_len);
-    if (cfg.num_layers > 1) log_both(out, "Layers: %zu\n", cfg.num_layers);
+    log_both(out, "Layers: %zu\n", cfg.num_layers);
     log_both(out, "Label column: %d\n", schema.label_col);
     log_both(out, "OpenMP max threads: %d\n", omp_get_max_threads());
-    log_both(out, "Partition mode: horizontal (hidden-dimension, AllGather/AllReduce via OpenMP barriers/reduction)\n");
+    log_both(out, "Partition mode: Hidden-Dimension Batch (whole mini-batch per barrier)\n");
 
     size_t raw_train_size = (size_t)(0.8 * (double)stats.valid_rows);
     size_t raw_test_size = stats.valid_rows - raw_train_size;
@@ -242,6 +284,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (sample_frac < 1.0) {
+        /* Random subset of windows, taken after chronological split and balancing,
+         * so no window crosses split and training set stays 1:1 in expectation. */
+        unsigned int sseed = sample_seed_set ? sample_seed : (cfg.shuffle_seed ^ 0x9e3779b9u);
+        size_t train_before = train_size, test_before = test_size;
+        train_size = sample_sequences(train, train_size, sample_frac, sseed);
+        test_size = sample_sequences(test, test_size, sample_frac, sseed);
+        log_both(out, "Sample fraction: %.4f (train windows %zu -> %zu, test windows %zu -> %zu)\n",
+                 sample_frac, train_before, train_size, test_before, test_size);
+    }
+
     if (shuffle_train) {
         shuffle_sequences(train, train_size, cfg.shuffle_seed);
     }
@@ -271,13 +324,13 @@ int main(int argc, char **argv) {
 
     SequentialRNN rnn;
     RNNGradients grads;
-    HorizontalScratch scratch;
-    if (!allocate_rnn(&rnn, &cfg) || !allocate_gradients(&grads, &cfg) || !allocate_horizontal_scratch(&scratch, &cfg)) {
+    BatchedScratch scratch;
+    if (!allocate_rnn(&rnn, &cfg) || !allocate_gradients(&grads, &cfg) || !allocate_batched_scratch(&scratch, &cfg, cfg.batch_size)) {
         log_both(out, "Error: failed to allocate model objects.\n");
         fclose(out);
         free_rnn(&rnn);
         free_gradients(&grads);
-        free_horizontal_scratch(&scratch);
+        free_batched_scratch(&scratch);
         free_stats(&norm_stats);
         free_sequences(train, train_size);
         free_sequences(test, test_size);
@@ -286,12 +339,31 @@ int main(int argc, char **argv) {
     }
     rnn_init(&rnn, &cfg, cfg.shuffle_seed);
 
+    int start_epoch = 0;
+    size_t resume_batch = 0;
+    int resume_train_correct = 0;
+    double resume_train_loss = 0.0;
+    double elapsed_offset = 0.0;
+    if (resume) {
+        RNNCkptHeader ck;
+        if (!rnn_ckpt_load(ckpt_path, &rnn, &cfg, train_size, test_size, sample_frac, &ck)) {
+            log_both(out, "Error: could not resume from checkpoint %s.\n", ckpt_path);
+            fclose(out);
+            return 1;
+        }
+        start_epoch = (int)ck.epoch;
+        resume_batch = (size_t)ck.next_batch;
+        resume_train_correct = (int)ck.train_correct;
+        resume_train_loss = ck.train_loss;
+        elapsed_offset = ck.elapsed;
+        log_both(out, "Resumed from checkpoint %s: epoch %d, next training window %zu, %.2f s already elapsed\n",
+                 ckpt_path, start_epoch + 1, resume_batch, elapsed_offset);
+    }
+
     omp_set_dynamic(0);
 
-    /* Shared accumulators declared before parallel region, so shared, not
-     * per-thread stack copies. Every thread computes same epoch/batch/sample
-     * indices from read-only values, so all reach each omp single and omp for in
-     * step. Only accumulator updates need guarding. */
+    /* Accumulators declared before parallel region, so shared.
+     * Every thread computes same indices, so all reach each omp single/for together. */
     int train_correct = 0;
     double train_loss = 0.0;
     int tp = 0, tn = 0, fp_count = 0, fn = 0, test_correct = 0;
@@ -301,14 +373,14 @@ int main(int argc, char **argv) {
 
     #pragma omp parallel
     {
-        for (int epoch = 0; epoch < cfg.num_epochs; epoch++) {
+        for (int epoch = start_epoch; epoch < cfg.num_epochs; epoch++) {
             #pragma omp single
             {
-                train_correct = 0;
-                train_loss = 0.0;
+                train_correct = (epoch == start_epoch) ? resume_train_correct : 0;
+                train_loss = (epoch == start_epoch) ? resume_train_loss : 0.0;
             }
 
-            for (size_t batch_start = 0; batch_start < train_size; batch_start += cfg.batch_size) {
+            for (size_t batch_start = (epoch == start_epoch) ? resume_batch : 0; batch_start < train_size; batch_start += cfg.batch_size) {
                 size_t batch_end = batch_start + cfg.batch_size;
                 if (batch_end > train_size) batch_end = train_size;
                 int batch_count = (int)(batch_end - batch_start);
@@ -316,17 +388,20 @@ int main(int argc, char **argv) {
                 #pragma omp single
                 rnn_zero_gradients(&grads, &cfg);
 
-                for (size_t i = batch_start; i < batch_end; i++) {
-                    RNNPrediction pred = rnn_accumulate_sequence_gradients(&rnn, &train[i], &cfg, pos_weight, &grads, &scratch);
-                    #pragma omp single
-                    {
-                        train_loss += pred.loss;
-                        if (pred.pred_label == train[i].label) train_correct++;
-                    }
+                rnn_accumulate_block_gradients(&rnn, &train[batch_start], (size_t)batch_count, &cfg, pos_weight, &grads, &scratch);
+                #pragma omp single
+                for (int b = 0; b < batch_count; b++) {
+                    train_loss += scratch.pred[b].loss;
+                    if (scratch.pred[b].pred_label == train[batch_start + b].label) train_correct++;
                 }
 
                 #pragma omp single
                 rnn_apply_gradients(&rnn, &grads, &cfg, batch_count);
+
+                #pragma omp single
+                if (ckpt_path && ckpt_every && ((batch_start / cfg.batch_size + 1) % ckpt_every == 0))
+                    rnn_ckpt_save(ckpt_path, &rnn, &cfg, train_size, test_size, sample_frac, epoch, batch_end, train_correct, train_loss,
+                                  elapsed_offset + (wall_now() - wall_start));
             }
 
             #pragma omp single
@@ -338,12 +413,16 @@ int main(int argc, char **argv) {
                 test_loss = 0.0;
             }
 
-            for (size_t i = 0; i < test_size; i++) {
-                const SequenceSample *sample = &test[i];
-                RNNPrediction pred = rnn_forward_sequence(&rnn, sample, &cfg, &scratch);
+            // Test windows scored in chunks of batch_size, forward only.
+            for (size_t c0 = 0; c0 < test_size; c0 += scratch.cap) {
+                size_t nc = test_size - c0;
+                if (nc > scratch.cap) nc = scratch.cap;
+                rnn_forward_block(&rnn, &test[c0], nc, &cfg, &scratch);
 
                 #pragma omp single
-                {
+                for (size_t b = 0; b < nc; b++) {
+                    const SequenceSample *sample = &test[c0 + b];
+                    RNNPrediction pred = scratch.pred[b];
                     test_loss += pred.loss;
                     if (pred.pred_label == sample->label) test_correct++;
 
@@ -361,12 +440,13 @@ int main(int argc, char **argv) {
                 precision = safe_div((double)tp, (double)(tp + fp_count));
                 recall = safe_div((double)tp, (double)(tp + fn));
                 f1 = safe_div(2.0 * precision * recall, precision + recall);
-                double elapsed_wall = difftime(time(NULL), wall_start);
+                double elapsed_wall = elapsed_offset + (wall_now() - wall_start);
 
                 log_both(out, "Epoch %d TRAIN | Loss %.6f | Acc %.2f%%\n", epoch + 1, avg_train_loss, train_acc);
                 log_both(out, "Epoch %d TEST  | Loss %.6f | Acc %.2f%% | Precision %.4f | Recall %.4f | F1 %.4f | Elapsed %.2f sec\n",
                          epoch + 1, avg_test_loss, test_acc, precision, recall, f1, elapsed_wall);
                 log_both(out, "Confusion Matrix: TN=%d FP=%d FN=%d TP=%d\n\n", tn, fp_count, fn, tp);
+                if (ckpt_path) rnn_ckpt_save(ckpt_path, &rnn, &cfg, train_size, test_size, sample_frac, epoch + 1, 0, 0, 0.0, elapsed_wall);
             }
         }
     }
@@ -376,7 +456,7 @@ int main(int argc, char **argv) {
     fclose(out);
     free_gradients(&grads);
     free_rnn(&rnn);
-    free_horizontal_scratch(&scratch);
+    free_batched_scratch(&scratch);
     free_stats(&norm_stats);
     free_sequences(train, train_size);
     free_sequences(test, test_size);

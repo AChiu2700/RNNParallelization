@@ -58,7 +58,7 @@ static int strict_strtod(const char *s, double *out) {
     return 0;
 }
 
-/* Monotonic wall clock, sub-second resolution. */
+// Monotonic wall clock, sub-second resolution.
 static double wall_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

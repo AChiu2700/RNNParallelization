@@ -1,5 +1,5 @@
-#ifndef DEFAULT_RNN_SEQ_VERTICLE_H
-#define DEFAULT_RNN_SEQ_VERTICLE_H
+#ifndef RNN_SEQ_VERTICLE_MULTILAYER_H
+#define RNN_SEQ_VERTICLE_MULTILAYER_H
 
 #include <ctype.h>
 #include <float.h>
@@ -23,12 +23,31 @@
 #define DEFAULT_MAX_ROWS 10000000UL
 #endif
 
+/* Default float. -DRNN_USE_DOUBLE switches whole model to double; macros
+ * expand to same *f calls in default build. Static assert below checks `real`
+ * matches build. */
+#ifdef RNN_USE_DOUBLE
+typedef double real;
+#define RNN_TANH tanh
+#define RNN_LOG  log
+#define RNN_EXP  exp
+#define RNN_MIN  fmin
+#define RNN_MAX  fmax
+_Static_assert(sizeof(real) == sizeof(double), "RNN_USE_DOUBLE must make real a double");
+#else
 typedef float real;
+#define RNN_TANH tanhf
+#define RNN_LOG  logf
+#define RNN_EXP  expf
+#define RNN_MIN  fminf
+#define RNN_MAX  fmaxf
+#endif
 
 typedef struct {
     size_t input_size;
     size_t hidden_size;
     size_t output_size;
+    size_t num_layers;  // L. 1 = single-layer model (default).
     size_t seq_len;
     size_t batch_size;
     real learning_rate;
@@ -98,38 +117,62 @@ typedef struct {
     size_t total_sequences;
 } DatasetStats;
 
-/*
- * Timestep-pipeline partitioning: each thread is stage owning contiguous
- * slice of timesteps. Sequences stream through GPipe-style, forward stage 0 ->
- * last, backward reversed, so in steady state every stage busy on different
- * sequence.
- *
- * Depth capped at seq_len (stage needs >=1 timestep), so
- * num_stages = min(num_threads, seq_len).
- */
+/* Temporal partitioning, each thread is stage owning contiguous timesteps, all L layers.
+ * Sequences stream GPipe-style, stages capped at seq_len.
+ * Only recurrent gradient crosses stages, L*hidden_size wide. */
 typedef struct {
     size_t ts_lo;  // first owned timestep (inclusive)
     size_t ts_hi;  // one past last owned timestep (exclusive)
 } StageRange;
 
-/*
- * Pipeline scratch, allocated once in main() before persistent parallel
- * region opens, shared by all stage threads. Local array in cooperative
- * function would be per-thread stack copy.
- *
- * Sized for one batch of in-flight sequences: forward keeps every sequence's
- * full hidden trace since reverse wavefront reads it back, and dh_carry holds
- * backprop signal handed down toward stage 0.
- */
+/* Pipeline scratch shared by all stages, allocated before parallel region.
+ * H_trace holds each sequence's per-layer hidden trace, dh_carry per-layer gradient handed down. */
 typedef struct {
     size_t capacity;  // == batch_size: max sequences in flight
-    real *H_trace;     /* capacity * (seq_len+1) * hidden_size: per-sequence forward hidden trace */
-    real *dh_carry;    /* capacity * hidden_size: per-sequence backprop signal handed between stages */
+    real *H_trace;     // capacity * rnn_h_total(cfg): per-sequence forward hidden trace, all layers
+    real *dh_carry;    // capacity * rnn_bh_total(cfg): per-sequence, per-layer backprop signal handed between stages
     real *logit;  // capacity: final-timestep logit per sequence
     real *score;  // capacity: sigmoid(logit) per sequence
     double *loss;  // capacity: per-sequence loss (weighted in training, plain in eval)
     int *pred_label;  // capacity: predicted label per sequence
-} VerticalScratch;
+} TemporalScratch;
+
+/* Weights are flat buffers plus per-layer offset table, batch merge and array reductions need contiguity.
+ * Wxh layer 0 is H x I, layers above H x H, Whh/bh per layer, Why/by top layer only.
+ * At L=1 layout and init order match single-layer program. */
+
+// Input width of layer l: raw features for layer 0, hidden size above it.
+static inline size_t rnn_layer_in_size(const RNNConfig *cfg, size_t l) {
+    return (l == 0) ? cfg->input_size : cfg->hidden_size;
+}
+static inline size_t rnn_wxh_off(const RNNConfig *cfg, size_t l) {
+    return (l == 0) ? 0
+                    : cfg->hidden_size * cfg->input_size
+                      + (l - 1) * cfg->hidden_size * cfg->hidden_size;
+}
+static inline size_t rnn_wxh_total(const RNNConfig *cfg) {
+    return cfg->hidden_size * cfg->input_size
+         + (cfg->num_layers - 1) * cfg->hidden_size * cfg->hidden_size;
+}
+static inline size_t rnn_whh_off(const RNNConfig *cfg, size_t l) {
+    return l * cfg->hidden_size * cfg->hidden_size;
+}
+static inline size_t rnn_whh_total(const RNNConfig *cfg) {
+    return cfg->num_layers * cfg->hidden_size * cfg->hidden_size;
+}
+static inline size_t rnn_bh_off(const RNNConfig *cfg, size_t l) {
+    return l * cfg->hidden_size;
+}
+static inline size_t rnn_bh_total(const RNNConfig *cfg) {
+    return cfg->num_layers * cfg->hidden_size;
+}
+// hidden trace, indexed [layer][timestep 0..seq_len][hidden], one sequence
+static inline size_t rnn_h_off(const RNNConfig *cfg, size_t l, size_t t) {
+    return (l * (cfg->seq_len + 1) + t) * cfg->hidden_size;
+}
+static inline size_t rnn_h_total(const RNNConfig *cfg) {
+    return cfg->num_layers * (cfg->seq_len + 1) * cfg->hidden_size;
+}
 
 void init_default_config(RNNConfig *cfg);
 void init_default_schema(DatasetSchema *schema);
@@ -149,8 +192,8 @@ int allocate_gradients(RNNGradients *grads, const RNNConfig *cfg);
 void free_gradients(RNNGradients *grads);
 int allocate_stats(NormalizationStats *stats, const RNNConfig *cfg);
 void free_stats(NormalizationStats *stats);
-int allocate_vertical_scratch(VerticalScratch *scratch, const RNNConfig *cfg);
-void free_vertical_scratch(VerticalScratch *scratch);
+int allocate_temporal_scratch(TemporalScratch *scratch, const RNNConfig *cfg);
+void free_temporal_scratch(TemporalScratch *scratch);
 /* Split seq_len timesteps contiguously across up to num_threads stages.
  * Writes ranges, sets *num_stages_out = min(num_threads, seq_len). */
 void compute_stage_ranges(StageRange *ranges, int num_threads, const RNNConfig *cfg, int *num_stages_out);
@@ -158,31 +201,17 @@ void rnn_init(SequentialRNN *rnn, const RNNConfig *cfg, unsigned int seed);
 real rnn_sigmoid(real x);
 void rnn_zero_gradients(RNNGradients *grads, const RNNConfig *cfg);
 
-/*
- * Cooperative pipeline drivers: all threads of enclosing parallel region call
- * these together, same args. Each thread is stage `tid` running per-tick
- * barrier wavefront. Threads with tid >= num_stages are idle but still enter,
- * since they take part in team-wide barriers. ranges/num_stages from
- * compute_stage_ranges().
- *
- * forward_batch runs forward wavefront over batch, fills H_trace and, on stage
- * owning final timestep, logit/score/loss/pred_label. If weighted_loss, loss
- * is pos_weight-scaled for training report, else plain loss for eval.
- *
- * backward_batch runs reverse wavefront, must follow forward_batch on same
- * batch. Accumulates into stage's own buffer, no cross-stage race. Caller
- * merges per-stage buffers in fixed stage order after region and applies once,
- * so result deterministic in thread count and bit-exact vs serial at
- * num_stages==1.
- */
+/* Cooperative drivers, all threads call together, tid >= num_stages idle but join barriers.
+ * forward_batch fills H_trace and outputs, backward_batch must follow on same batch.
+ * Caller merges stage buffers in stage order, bit-exact vs serial at one stage. */
 void rnn_pipeline_forward_batch(SequentialRNN *rnn, const SequenceSample *batch, int batch_count,
                                 const RNNConfig *cfg, real pos_weight, int weighted_loss,
                                 const StageRange *ranges, int num_stages,
-                                int tid, VerticalScratch *scratch);
+                                int tid, TemporalScratch *scratch);
 void rnn_pipeline_backward_batch(SequentialRNN *rnn, const SequenceSample *batch, int batch_count,
                                  const RNNConfig *cfg, real pos_weight,
                                  const StageRange *ranges, int num_stages,
-                                 int tid, VerticalScratch *scratch, RNNGradients *stage_grads_tid);
+                                 int tid, TemporalScratch *scratch, RNNGradients *stage_grads_tid);
 void rnn_add_gradients(RNNGradients *dst, const RNNGradients *src, const RNNConfig *cfg);
 
 void rnn_apply_gradients(SequentialRNN *rnn, const RNNGradients *grads, const RNNConfig *cfg, int batch_count);
@@ -200,6 +229,9 @@ void free_sequences(SequenceSample *seqs, size_t count);
 size_t build_sequences(const RawSample *rows, size_t n_rows, SequenceSample *seqs, size_t max_seqs, const RNNConfig *cfg);
 void shuffle_raw_samples(RawSample *data, size_t n, unsigned int seed);
 void shuffle_sequences(SequenceSample *data, size_t n, unsigned int seed);
+// Keeps seeded uniform random fraction of windows (0 < frac <= 1), frees rest,
+// returns new count. frac >= 1 is no-op.
+size_t sample_sequences(SequenceSample *data, size_t n, double frac, unsigned int seed);
 void compute_class_counts(const SequenceSample *data, size_t n, int *neg_count, int *pos_count);
 void log_both(FILE *out, const char *fmt, ...);
 

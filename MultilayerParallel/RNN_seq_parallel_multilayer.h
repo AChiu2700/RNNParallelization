@@ -23,16 +23,8 @@
 #define DEFAULT_MAX_ROWS 10000000UL
 #endif
 
-/* Model precision.
- *
- * Default float.
- *
- * -DRNN_USE_DOUBLE switches whole model to double, for finite-difference
- * gradcheck.c: analytic gradient vs (L(w+eps)-L(w-eps))/2eps. Subtraction
- * eats most of float's ~7 digits, so float check only good to few percent.
- * Double good to ~1e-9.
- *
- * Macros below expand to same float calls in default build. */
+/* Model precision, float by default.
+ * -DRNN_USE_DOUBLE switches to double for gradcheck, float loses most digits there. */
 #ifdef RNN_USE_DOUBLE
 typedef double real;
 #define RNN_TANH tanh
@@ -124,22 +116,9 @@ typedef struct {
 } DatasetStats;
 
 
-/* ---------------------------------------------------------------------------
- * Layer-indexed weight layout
- *
- * Weights are flat contiguous buffers plus per-layer offset table, not
- * `real **`: batch gradient merge walks buffers end to end, and hidden-dim
- * array-section reduction needs contiguous section.
- *
- *   Wxh      layer 0 is H x I (raw features); layers above are H x H
- *            (hidden state below)
- *   Whh      L blocks of H x H
- *   bh       L blocks of H
- *   Why, by  top layer only, applied to its final hidden state
- *
- * At L=1 totals collapse to single-layer sizes and rnn_init draws weights in
- * same order, so L=1 model matches single-layer program exactly.
- * --------------------------------------------------------------------------- */
+/* Weights are flat buffers plus per-layer offset table, batch merge and array reductions need contiguity.
+ * Wxh layer 0 is H x I, layers above H x H, Whh/bh per layer, Why/by top layer only.
+ * At L=1 layout and init order match single-layer program. */
 
 // Input width of layer l: raw features for layer 0, hidden size above it.
 static inline size_t rnn_layer_in_size(const RNNConfig *cfg, size_t l) {
@@ -227,10 +206,8 @@ int load_numeric_dataset(const char *dataset_path,
                          RawSample **rows_out,
                          DatasetStats *stats_out);
 
-/* Deterministic data-parallel gradient merge: dst += src, flat-indexed over
- * cfg's runtime sizes. No shared writes in omp parallel region; callers merge
- * per-thread buffers here in fixed ascending thread order after region, so
- * result independent of thread count. */
+/* Gradient merge dst += src over runtime sizes.
+ * Called in ascending thread order after parallel region, so deterministic. */
 void rnn_add_gradients(RNNGradients *dst, const RNNGradients *src, const RNNConfig *cfg);
 
 #endif

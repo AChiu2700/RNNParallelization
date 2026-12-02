@@ -1,42 +1,11 @@
-/* gradcheck.c -- finite-difference check of layer-indexed BPTT.
- *
- * Backward pass uses two-source dh in rnn_accumulate_sequence_gradients():
- *
- *     dh[l][t] = dh_next[l]   (recurrent, from timestep t+1, same layer)
- *              + dh_up[l]     (vertical,  from layer l+1, same timestep)
- *
- * For every weight w computes central difference
- *
- *     dL/dw ~= ( L(w + eps) - L(w - eps) ) / 2 eps
- *
- * and compares to analytic gradient from backward pass. L(.) is same weighted
- * loss backward pass differentiates: rnn_forward_sequence() returns unweighted
- * loss, class_weight is constant scale, so class_weight * loss is exact.
- *
- * Build in double (-DRNN_USE_DOUBLE): central difference cancels most digits,
- * float leaves ~2 usable.
- *
- *   gcc -O2 -std=gnu99 -DRNN_USE_DOUBLE gradcheck.c RNN_seq_multilayer.c RNN_dataset.c \
- *       -o gradcheck -lm
- *   ./gradcheck            # exits 0 on pass, 1 on any failure
- *
- * Results per weight block, Wxh split per layer: Wxh[l>0] is fed by dh_down,
- * so it isolates vertical term.
- */
+/* Finite-difference check of BPTT, every weight vs (L(w+eps) - L(w-eps)) / 2eps, exit 0 on pass.
+ * Build in double: gcc -O2 -std=gnu99 -DRNN_USE_DOUBLE gradcheck.c RNN_seq_multilayer.c RNN_dataset.c -o gradcheck -lm
+ * Wxh[l>0] checks vertical gradient term. */
 
 #include "RNN_seq_multilayer.h"
 
-/* Accept if |analytic - numeric| <= FD_ATOL + FD_RTOL * |analytic|,
- * not pure relative test.
- *
- * Central difference has absolute noise floor: roundoff in two loss
- * evaluations ~machine_eps * |L|, divided by 2*eps, so in double with
- * eps=1e-5 numeric derivative good to ~1e-10 absolute. Deep in stack true
- * gradients fall to 1e-8..1e-9 (normal decay in vanilla RNN), where pure
- * relative test compares noise with noise and fails on correct code.
- *
- * FD_EPS 1e-5 near optimum for double: truncation error grows as eps^2,
- * roundoff as 1/eps, crossing near (machine_eps)^(1/3) ~ 6e-6. */
+/* Pass if |analytic - numeric| <= FD_ATOL + FD_RTOL * |analytic|, absolute floor for tiny deep gradients.
+ * FD_EPS 1e-5 balances truncation (eps^2) and roundoff (1/eps) in double. */
 #ifdef RNN_USE_DOUBLE
 #define FD_EPS  1e-5
 #define FD_RTOL 1e-5
@@ -97,16 +66,8 @@ static int check_config(size_t I, size_t H, size_t L, size_t S,
     }
     rnn_init(&rnn, &cfg, seed);
 
-    /* Move off training init.
-     *
-     * rnn_init draws weights uniform in [-0.1, 0.1], biases 0. With weights that
-     * small hidden activations stay near zero, signal decays through timestep and
-     * layer axes, and two layers down true gradients are ~1e-9, at finite
-     * difference noise floor: check would compare noise with noise.
-     *
-     * Larger weights and nonzero biases put tanh in responsive band, gradients
-     * O(1e-2..1e-4), so wrong term shows as wrong number, not noise. Derivative
-     * correctness does not depend on weight values. */
+    /* Move weights off training init, small init leaves deep gradients at noise level (~1e-9).
+     * Larger weights and nonzero biases keep gradients measurable, correctness does not depend on values. */
     for (size_t i = 0; i < rnn_wxh_total(&cfg); i++) rnn.Wxh[i] = (real)(0.8 * frand());
     for (size_t i = 0; i < rnn_whh_total(&cfg); i++) rnn.Whh[i] = (real)(0.8 * frand());
     for (size_t i = 0; i < cfg.output_size * H; i++)  rnn.Why[i] = (real)(0.8 * frand());

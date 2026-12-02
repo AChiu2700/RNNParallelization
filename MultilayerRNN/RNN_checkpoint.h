@@ -1,17 +1,9 @@
 #ifndef RNN_CHECKPOINT_H
 #define RNN_CHECKPOINT_H
 
-/* Checkpoint / resume for multi-layer programs. Same file in each folder;
- * include after folder's RNN_seq_*.h (uses SequentialRNN, RNNConfig,
- * rnn_*_total helpers).
- *
- * Plain SGD, no optimizer state, training order fixed by seeded shuffle before
- * epoch loop, so checkpoint = weights + position in training. Resume rebuilds
- * data pipeline from same flags (same windows, same order) and continues.
- *
- * File layout: RNNCkptHeader, then Wxh, Whh, Why, bh, by as raw `real` arrays.
- * Write to PATH.tmp, fsync, rename; previous good file kept as PATH.prev, so
- * crash mid-write always leaves one valid checkpoint. */
+/* Checkpoint/resume for multi-layer programs, include after RNN_seq_*.h.
+ * Plain SGD with fixed shuffle seed, so checkpoint = weights + epoch + batch.
+ * Written to PATH.tmp then renamed, last good file kept as PATH.prev. */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -19,17 +11,17 @@
 #include <unistd.h>
 
 typedef struct {
-    char magic[8];             /* "RNNCKPT1" */
-    uint32_t real_size;        /* sizeof(real): float and double builds do not mix */
+    char magic[8];             // "RNNCKPT1"
+    uint32_t real_size;        // sizeof(real): float and double builds do not mix
     uint32_t reserved;
     uint64_t input_size, hidden_size, output_size, num_layers, seq_len, batch_size;
     uint64_t train_size, test_size, shuffle_seed;
     double sample_frac;
-    uint64_t epoch;            /* 0-based epoch in progress (== finished epochs when next_batch == 0) */
-    uint64_t next_batch;       /* index of next training window in that epoch */
-    uint64_t train_correct;    /* running counters for partly finished epoch */
+    uint64_t epoch;            // 0-based epoch in progress (== finished epochs when next_batch == 0)
+    uint64_t next_batch;       // index of next training window in that epoch
+    uint64_t train_correct;    // running counters for partly finished epoch
     double train_loss;
-    double elapsed;            /* training seconds spent before this save */
+    double elapsed;            // training seconds spent before this save
 } RNNCkptHeader;
 
 static size_t rnn_ckpt_why_total(const RNNConfig *cfg) { return cfg->output_size * cfg->hidden_size; }
@@ -82,7 +74,7 @@ static int rnn_ckpt_save(const char *path, const SequentialRNN *rnn, const RNNCo
     if (fclose(f) != 0) ok = 0;
     if (!ok) { fprintf(stderr, "checkpoint: write failed for %s\n", tmp); remove(tmp); return 0; }
 
-    (void)rename(path, prev);              /* keep last good one; fine if none exists */
+    (void)rename(path, prev);              // keep last good one; fine if none exists
     if (rename(tmp, path) != 0) { fprintf(stderr, "checkpoint: rename failed for %s\n", path); return 0; }
     return 1;
 }

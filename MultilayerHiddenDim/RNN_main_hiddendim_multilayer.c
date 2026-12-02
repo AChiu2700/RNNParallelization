@@ -1,5 +1,5 @@
 #include <omp.h>
-#include "RNN_seq_horizontal_multilayer.h"
+#include "RNN_seq_hiddendim_multilayer.h"
 #include "RNN_checkpoint.h"
 
 static double safe_div(double num, double den) {
@@ -59,7 +59,7 @@ static int strict_strtod(const char *s, double *out) {
     return 0;
 }
 
-/* Monotonic wall clock, sub-second resolution. */
+// Monotonic wall clock, sub-second resolution.
 static double wall_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
     log_both(out, "Layers: %zu\n", cfg.num_layers);
     log_both(out, "Label column: %d\n", schema.label_col);
     log_both(out, "OpenMP max threads: %d\n", omp_get_max_threads());
-    log_both(out, "Partition mode: horizontal (hidden-dimension, AllGather/AllReduce via OpenMP barriers/reduction)\n");
+    log_both(out, "Partition mode: hidden-dimension per sequence (AllGather/AllReduce via OpenMP barriers/reduction)\n");
 
     size_t raw_train_size = (size_t)(0.8 * (double)stats.valid_rows);
     size_t raw_test_size = stats.valid_rows - raw_train_size;
@@ -324,13 +324,13 @@ int main(int argc, char **argv) {
 
     SequentialRNN rnn;
     RNNGradients grads;
-    HorizontalScratch scratch;
-    if (!allocate_rnn(&rnn, &cfg) || !allocate_gradients(&grads, &cfg) || !allocate_horizontal_scratch(&scratch, &cfg)) {
+    HiddenDimScratch scratch;
+    if (!allocate_rnn(&rnn, &cfg) || !allocate_gradients(&grads, &cfg) || !allocate_hiddendim_scratch(&scratch, &cfg)) {
         log_both(out, "Error: failed to allocate model objects.\n");
         fclose(out);
         free_rnn(&rnn);
         free_gradients(&grads);
-        free_horizontal_scratch(&scratch);
+        free_hiddendim_scratch(&scratch);
         free_stats(&norm_stats);
         free_sequences(train, train_size);
         free_sequences(test, test_size);
@@ -362,10 +362,8 @@ int main(int argc, char **argv) {
 
     omp_set_dynamic(0);
 
-    /* Shared accumulators declared before parallel region, so shared, not
-     * per-thread stack copies. Every thread computes same epoch/batch/sample
-     * indices from read-only values, so all reach each omp single and omp for in
-     * step. Only accumulator updates need guarding. */
+    /* Accumulators declared before parallel region, so shared.
+     * Every thread computes same indices, so all reach each omp single/for together. */
     int train_correct = 0;
     double train_loss = 0.0;
     int tp = 0, tn = 0, fp_count = 0, fn = 0, test_correct = 0;
@@ -456,7 +454,7 @@ int main(int argc, char **argv) {
     fclose(out);
     free_gradients(&grads);
     free_rnn(&rnn);
-    free_horizontal_scratch(&scratch);
+    free_hiddendim_scratch(&scratch);
     free_stats(&norm_stats);
     free_sequences(train, train_size);
     free_sequences(test, test_size);

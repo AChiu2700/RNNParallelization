@@ -1,5 +1,5 @@
-#ifndef DEFAULT_RNN_SEQ_H
-#define DEFAULT_RNN_SEQ_H
+#ifndef RNN_SEQ_HORIZONTAL_MULTILAYER_H
+#define RNN_SEQ_HORIZONTAL_MULTILAYER_H
 
 #include <ctype.h>
 #include <float.h>
@@ -18,21 +18,13 @@
 #endif
 
 #ifndef DEFAULT_MAX_ROWS
-// Loads full dataset by default. CIC combined ~2.83M rows, KDD full ~4.9M,
-// 10M leaves headroom. Override with --max-rows.
+/* Load full datasets by default: CIC combined ~2.83M rows, KDD full ~4.9M.
+ * 10M leaves headroom. Override with --max-rows. */
 #define DEFAULT_MAX_ROWS 10000000UL
 #endif
 
-/* Model precision.
- *
- * Default float.
- *
- * -DRNN_USE_DOUBLE switches whole model to double, for finite-difference
- * gradcheck.c: analytic gradient vs (L(w+eps)-L(w-eps))/2eps. Subtraction
- * eats most of float's ~7 digits, so float check only good to few percent.
- * Double good to ~1e-9.
- *
- * Macros below expand to same float calls in default build. */
+/* Model precision, float by default.
+ * -DRNN_USE_DOUBLE switches to double for gradcheck, float loses most digits there. */
 #ifdef RNN_USE_DOUBLE
 typedef double real;
 #define RNN_TANH tanh
@@ -53,7 +45,7 @@ typedef struct {
     size_t input_size;
     size_t hidden_size;
     size_t output_size;
-    size_t num_layers;  // L. 1 = single layer model (default)
+    size_t num_layers;  // L. 1 = single-layer model (default).
     size_t seq_len;
     size_t batch_size;
     real learning_rate;
@@ -123,25 +115,26 @@ typedef struct {
     size_t total_sequences;
 } DatasetStats;
 
+/* Shared scratch for hidden-dim split, allocated before parallel region.
+ * Must live outside thread stacks so every thread sees same buffers. */
+typedef struct {
+    real *h;           // rnn_h_total(cfg) = L*(seq_len+1)*hidden_size, forward/backward trace
+    real *dh_cur;      // L * hidden_size, backprop signal into each layer from timestep t+1
+    real *dh_prev;     // L * hidden_size, backprop signal accumulated for timestep t-1
+    real *dh_up;       /* L * hidden_size, vertical gradient layer l+1 hands down to layer l at
+                        * same timestep. Zeroed per timestep, written by layer above through
+                        * array-section reduction (fan-in over its owned hidden units, like
+                        * dh_prev), then read by layer below. Unused at L=1. */
+    real *logit_accum; /* 1 element, shared reduction target for final-timestep logit. Needs shared
+                         * slot for same reason as h/dh: plain local as reduction variable on orphaned
+                         * omp for is separate stack variable per thread, nothing shared to combine into. */
+} HiddenDimScratch;
 
-/* ---------------------------------------------------------------------------
- * Layer-indexed weight layout
- *
- * Weights are flat contiguous buffers plus per-layer offset table, not
- * `real **`: batch gradient merge walks buffers end to end, and hidden-dim
- * array-section reduction needs contiguous section.
- *
- *   Wxh      layer 0 is H x I (raw features); layers above are H x H
- *            (hidden state below)
- *   Whh      L blocks of H x H
- *   bh       L blocks of H
- *   Why, by  top layer only, applied to its final hidden state
- *
- * At L=1 totals collapse to single-layer sizes and rnn_init draws weights in
- * same order, so L=1 model matches single-layer program exactly.
- * --------------------------------------------------------------------------- */
+/* Weights are flat buffers plus per-layer offset table, batch merge and array reductions need contiguity.
+ * Wxh layer 0 is H x I, layers above H x H, Whh/bh per layer, Why/by top layer only.
+ * At L=1 layout and init order match single-layer program. */
 
-// input width of layer l: raw features at layer 0, else hidden state below
+// Input width of layer l: raw features for layer 0, hidden size above it.
 static inline size_t rnn_layer_in_size(const RNNConfig *cfg, size_t l) {
     return (l == 0) ? cfg->input_size : cfg->hidden_size;
 }
@@ -166,7 +159,7 @@ static inline size_t rnn_bh_off(const RNNConfig *cfg, size_t l) {
 static inline size_t rnn_bh_total(const RNNConfig *cfg) {
     return cfg->num_layers * cfg->hidden_size;
 }
-// hidden trace, [layer][timestep 0..seq_len][hidden]
+// hidden trace, indexed [layer][timestep 0..seq_len][hidden]
 static inline size_t rnn_h_off(const RNNConfig *cfg, size_t l, size_t t) {
     return (l * (cfg->seq_len + 1) + t) * cfg->hidden_size;
 }
@@ -192,15 +185,20 @@ int allocate_gradients(RNNGradients *grads, const RNNConfig *cfg);
 void free_gradients(RNNGradients *grads);
 int allocate_stats(NormalizationStats *stats, const RNNConfig *cfg);
 void free_stats(NormalizationStats *stats);
+int allocate_hiddendim_scratch(HiddenDimScratch *scratch, const RNNConfig *cfg);
+void free_hiddendim_scratch(HiddenDimScratch *scratch);
 void rnn_init(SequentialRNN *rnn, const RNNConfig *cfg, unsigned int seed);
 real rnn_sigmoid(real x);
 void rnn_zero_gradients(RNNGradients *grads, const RNNConfig *cfg);
-RNNPrediction rnn_forward_sequence(SequentialRNN *rnn, const SequenceSample *sample, const RNNConfig *cfg);
-RNNPrediction rnn_accumulate_sequence_gradients(SequentialRNN *rnn, const SequenceSample *sample, const RNNConfig *cfg, real pos_weight, RNNGradients *grads);
+
+/* Cooperative, all threads of parallel region call it with same args.
+ * Each thread computes its own slice of hidden units. */
+RNNPrediction rnn_forward_sequence(SequentialRNN *rnn, const SequenceSample *sample, const RNNConfig *cfg, HiddenDimScratch *scratch);
+RNNPrediction rnn_accumulate_sequence_gradients(SequentialRNN *rnn, const SequenceSample *sample, const RNNConfig *cfg, real pos_weight, RNNGradients *grads, HiddenDimScratch *scratch);
+
 void rnn_apply_gradients(SequentialRNN *rnn, const RNNGradients *grads, const RNNConfig *cfg, int batch_count);
 void compute_normalization_stats(const SequenceSample *data, size_t n_samples, const RNNConfig *cfg, NormalizationStats *stats);
 void apply_normalization(SequenceSample *data, size_t n_samples, const RNNConfig *cfg, const NormalizationStats *stats);
-
 
 size_t balance_binary_rows(const RawSample *rows, size_t n_rows, RawSample **balanced_rows_out, real benign_to_attack_ratio, unsigned int seed);
 /* Sequence-level 1:1 balancing: undersamples benign windows, not raw rows,
@@ -213,6 +211,9 @@ void free_sequences(SequenceSample *seqs, size_t count);
 size_t build_sequences(const RawSample *rows, size_t n_rows, SequenceSample *seqs, size_t max_seqs, const RNNConfig *cfg);
 void shuffle_raw_samples(RawSample *data, size_t n, unsigned int seed);
 void shuffle_sequences(SequenceSample *data, size_t n, unsigned int seed);
+// Keeps seeded uniform random fraction of windows (0 < frac <= 1), frees rest,
+// returns new count. frac >= 1 is no-op.
+size_t sample_sequences(SequenceSample *data, size_t n, double frac, unsigned int seed);
 void compute_class_counts(const SequenceSample *data, size_t n, int *neg_count, int *pos_count);
 void log_both(FILE *out, const char *fmt, ...);
 

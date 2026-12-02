@@ -59,7 +59,7 @@ static int strict_strtod(const char *s, double *out) {
     return 0;
 }
 
-/* Monotonic wall clock, sub-second resolution. */
+// Monotonic wall clock, sub-second resolution.
 static double wall_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -357,10 +357,8 @@ int main(int argc, char **argv) {
                  ckpt_path, start_epoch + 1, resume_batch, elapsed_offset);
     }
 
-    /* Deterministic data-parallel training. Fixed team size keeps merge order
-     * stable; each thread has own gradient/loss/count buffers, so no shared writes
-     * in parallel region, no race, no critical section. Buffers merged in
-     * ascending thread order after region. Result independent of thread count. */
+    /* Deterministic data-parallel training, each thread has own gradient/loss buffers.
+     * Buffers merged in ascending thread order after region, no race. */
     omp_set_dynamic(0);
     int max_threads = omp_get_max_threads();
 

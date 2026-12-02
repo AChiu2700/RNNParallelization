@@ -1,5 +1,5 @@
 #include <omp.h>
-#include "RNN_seq_verticle_multilayer.h"
+#include "RNN_seq_temporal_multilayer.h"
 #include "RNN_checkpoint.h"
 
 static double safe_div(double num, double den) {
@@ -59,7 +59,7 @@ static int strict_strtod(const char *s, double *out) {
     return 0;
 }
 
-/* Monotonic wall clock, sub-second resolution. */
+// Monotonic wall clock, sub-second resolution.
 static double wall_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
     log_both(out, "Layers: %zu\n", cfg.num_layers);
     log_both(out, "Label column: %d\n", schema.label_col);
     log_both(out, "OpenMP max threads: %d\n", omp_get_max_threads());
-    log_both(out, "Partition mode: vertical (timestep pipeline, multi-layer -- a stage runs ALL layers per owned timestep; GPipe-style fwd/reverse-bwd wavefront via OpenMP barriers)\n");
+    log_both(out, "Partition mode: temporal (timestep pipeline, multi-layer -- a stage runs ALL layers per owned timestep; GPipe-style fwd/reverse-bwd wavefront via OpenMP barriers)\n");
 
     size_t raw_train_size = (size_t)(0.8 * (double)stats.valid_rows);
     size_t raw_test_size = stats.valid_rows - raw_train_size;
@@ -324,10 +324,8 @@ int main(int argc, char **argv) {
 
     omp_set_dynamic(0);
 
-    /* Pipeline geometry: threads are stages over timestep axis, so stage count
-     * capped at seq_len (stage needs >=1 timestep). Each stage backprops (all
-     * layers) into own gradient buffer (stage_grads[s]), no cross-stage race;
-     * merged in fixed stage order once per batch. */
+    /* Threads are stages over timesteps, stage count capped at seq_len.
+     * Each stage backprops into own stage_grads, merged in fixed stage order per batch. */
     int max_threads = omp_get_max_threads();
     int num_stages = 0;
     StageRange *ranges = (StageRange *)malloc(cfg.seq_len * sizeof(StageRange));
@@ -342,14 +340,14 @@ int main(int argc, char **argv) {
 
     SequentialRNN rnn;
     RNNGradients grads;
-    VerticalScratch scratch;
+    TemporalScratch scratch;
     if (!allocate_rnn(&rnn, &cfg) || !allocate_gradients(&grads, &cfg) ||
-        !allocate_vertical_scratch(&scratch, &cfg) || !stage_alloc_ok) {
+        !allocate_temporal_scratch(&scratch, &cfg) || !stage_alloc_ok) {
         log_both(out, "Error: failed to allocate model objects.\n");
         fclose(out);
         free_rnn(&rnn);
         free_gradients(&grads);
-        free_vertical_scratch(&scratch);
+        free_temporal_scratch(&scratch);
         if (stage_grads) { for (int s = 0; s < num_stages; s++) free_gradients(&stage_grads[s]); free(stage_grads); }
         free(ranges);
         free_stats(&norm_stats);
@@ -383,10 +381,8 @@ int main(int argc, char **argv) {
 
     log_both(out, "Pipeline stages: %d (of %d threads; capped at seq_len=%zu)\n\n", num_stages, max_threads, cfg.seq_len);
 
-    /* Shared accumulators declared before parallel region, so shared, not
-     * per-thread stack copies. Every thread computes same epoch/batch/sample
-     * indices from read-only values, so all reach each omp single and omp for in
-     * step. Only accumulator updates need guarding. */
+    /* Accumulators declared before parallel region, so shared.
+     * Every thread computes same indices, so all reach each omp single/for together. */
     int train_correct = 0;
     double train_loss = 0.0;
     int tp = 0, tn = 0, fp_count = 0, fn = 0, test_correct = 0;
@@ -498,7 +494,7 @@ int main(int argc, char **argv) {
     fclose(out);
     free_gradients(&grads);
     free_rnn(&rnn);
-    free_vertical_scratch(&scratch);
+    free_temporal_scratch(&scratch);
     for (int s = 0; s < num_stages; s++) free_gradients(&stage_grads[s]);
     free(stage_grads);
     free(ranges);
