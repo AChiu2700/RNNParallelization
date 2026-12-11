@@ -1,4 +1,4 @@
-#include "RNN_seq_parallel_multilayer.h"
+#include "RNN_seq_batch_multilayer.h"
 
 static char *dup_string(const char *s) {
     size_t len = strlen(s);

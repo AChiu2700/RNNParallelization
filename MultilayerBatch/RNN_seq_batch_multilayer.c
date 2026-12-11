@@ -1,4 +1,4 @@
-#include "RNN_seq_parallel_multilayer.h"
+#include "RNN_seq_batch_multilayer.h"
 #include <stdint.h>
 
 static real rand_weight(void) {

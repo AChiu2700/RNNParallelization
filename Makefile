@@ -33,7 +33,7 @@ LDLIBS  ?= -lm
 MULTI_DIR = MultilayerRNN
 MHD_DIR = MultilayerHiddenDim
 MTEMP_DIR = MultilayerTemporal
-MPAR_DIR  = MultilayerParallel
+MPAR_DIR  = MultilayerBatch
 MHDB_DIR   = MultilayerHiddenDimBatch
 
 .PHONY: all omp31 multilayer multilayer31 multilayer-double multihd multitemporal multipar multi multihdb clean check gradcheck gradcheck-multi
@@ -50,7 +50,7 @@ multilayer31: omp31
 # Double-precision builds, separate binary names (*_dbl).
 multilayer-double:
 	cd "$(MULTI_DIR)"  && $(CC) $(CFLAGS) -DRNN_USE_DOUBLE RNN_main_multilayer.c RNN_seq_multilayer.c RNN_dataset.c -o rnn_multilayer_dbl $(LDLIBS)
-	cd "$(MPAR_DIR)"   && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_parallel_multilayer.c RNN_seq_parallel_multilayer.c RNN_dataset.c -o rnn_parallel_multilayer_dbl $(LDLIBS)
+	cd "$(MPAR_DIR)"   && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_batch_multilayer.c RNN_seq_batch_multilayer.c RNN_dataset.c -o rnn_batch_multilayer_dbl $(LDLIBS)
 	cd "$(MHD_DIR)" && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_hiddendim_multilayer.c RNN_seq_hiddendim_multilayer.c RNN_dataset.c -o rnn_hiddendim_multilayer_dbl $(LDLIBS)
 	cd "$(MTEMP_DIR)"  && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_temporal_multilayer.c RNN_seq_temporal_multilayer.c RNN_dataset.c -o rnn_temporal_multilayer_dbl $(LDLIBS)
 	cd "$(MHDB_DIR)"    && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_hiddendim_batch.c RNN_seq_hiddendim_batch.c RNN_dataset.c -o rnn_hiddendim_batch_dbl $(LDLIBS)
@@ -73,8 +73,8 @@ multitemporal:
 
 # Batch: private gradient copy per thread, one ordered merge per mini-batch.
 multipar:
-	@echo "==> MultilayerParallel (OpenMP, batch partitioning)"
-	cd "$(MPAR_DIR)" && $(CC) $(CFLAGS) $(OMPFLAG) RNN_main_parallel_multilayer.c RNN_seq_parallel_multilayer.c RNN_dataset.c -o rnn_parallel_multilayer $(LDLIBS)
+	@echo "==> MultilayerBatch (OpenMP, batch partitioning)"
+	cd "$(MPAR_DIR)" && $(CC) $(CFLAGS) $(OMPFLAG) RNN_main_batch_multilayer.c RNN_seq_batch_multilayer.c RNN_dataset.c -o rnn_batch_multilayer $(LDLIBS)
 
 # Serial baseline (no OpenMP).
 multi:
@@ -104,10 +104,10 @@ gradcheck-multi:
 
 clean:
 	rm -f "$(MULTI_DIR)/rnn_multilayer" "$(MULTI_DIR)/gradcheck" \
-	      "$(MPAR_DIR)/rnn_parallel_multilayer" \
+	      "$(MPAR_DIR)/rnn_batch_multilayer" \
 	      "$(MHD_DIR)/rnn_hiddendim_multilayer" \
 	      "$(MTEMP_DIR)/rnn_temporal_multilayer" \
 	      "$(MHDB_DIR)/rnn_hiddendim_batch" \
-	      "$(MULTI_DIR)/rnn_multilayer_dbl" "$(MPAR_DIR)/rnn_parallel_multilayer_dbl" \
+	      "$(MULTI_DIR)/rnn_multilayer_dbl" "$(MPAR_DIR)/rnn_batch_multilayer_dbl" \
 	      "$(MHD_DIR)/rnn_hiddendim_multilayer_dbl" "$(MTEMP_DIR)/rnn_temporal_multilayer_dbl" \
 	      "$(MHDB_DIR)/rnn_hiddendim_batch_dbl"

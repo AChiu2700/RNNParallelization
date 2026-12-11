@@ -1,5 +1,5 @@
-#ifndef RNN_SEQ_PARALLEL_MULTILAYER_H
-#define RNN_SEQ_PARALLEL_MULTILAYER_H
+#ifndef RNN_SEQ_BATCH_MULTILAYER_H
+#define RNN_SEQ_BATCH_MULTILAYER_H
 
 #include <ctype.h>
 #include <float.h>

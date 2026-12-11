@@ -1,5 +1,5 @@
 #include <omp.h>
-#include "RNN_seq_parallel_multilayer.h"
+#include "RNN_seq_batch_multilayer.h"
 #include "RNN_checkpoint.h"
 
 static double safe_div(double num, double den) {

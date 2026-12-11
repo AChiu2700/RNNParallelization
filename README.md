@@ -8,7 +8,7 @@ only difference between runs is which part of the RNN the threads split.
 | Folder | Strategy | What the threads split |
 |---|---|---|
 | `MultilayerRNN/` | serial baseline | nothing |
-| `MultilayerParallel/` | batch partitioning | whole sequences of the mini-batch |
+| `MultilayerBatch/` | batch partitioning | whole sequences of the mini-batch |
 | `MultilayerTemporal/` | temporal partitioning | blocks of timesteps (pipeline stages) |
 | `MultilayerHiddenDimBatch/` | Hidden-Dimension Batch partitioning | hidden units, whole mini-batch per barrier |
 | `MultilayerHiddenDim/` | hidden-dimension, per sequence (first version) | hidden units, one sequence per barrier |
@@ -46,7 +46,7 @@ training statistics.
 
 ```bash
 cd MultilayerRNN && ./rnn_multilayer ../KDD_Dataset/KDD_processed_dataset.csv out.txt
-cd MultilayerParallel && OMP_NUM_THREADS=16 ./rnn_parallel_multilayer ../CIC_Dataset/combined.csv out.txt --epochs 10
+cd MultilayerBatch && OMP_NUM_THREADS=16 ./rnn_batch_multilayer ../CIC_Dataset/combined.csv out.txt --epochs 10
 ```
 
 Defaults: H = 64, T = 8, B = 16, L = 1, 10 epochs, learning rate 0.001, gradients clipped to ±5.
