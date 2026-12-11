@@ -32,18 +32,19 @@ LDLIBS  ?= -lm
 
 MULTI_DIR = MultilayerRNN
 MHD_DIR = MultilayerHiddenDim
+MTEMP_DIR = MultilayerTemporal
 MPAR_DIR  = MultilayerParallel
 MHDB_DIR   = MultilayerHiddenDimBatch
 
-.PHONY: all omp31 multilayer multilayer31 multilayer-double multihd multipar multi multihdb clean check gradcheck gradcheck-multi
+.PHONY: all omp31 multilayer multilayer31 multilayer-double multihd multitemporal multipar multi multihdb clean check gradcheck gradcheck-multi
 
-all: multi multipar multihd multihdb
+all: multi multipar multitemporal multihd multihdb
 
 # Everything that builds under OpenMP 3.1 (per-sequence hidden-dim excluded).
-omp31: multi multipar multihdb
+omp31: multi multipar multitemporal multihdb
 
 # Same as all, kept for the cluster scripts.
-multilayer: multi multipar multihd multihdb
+multilayer: multi multipar multitemporal multihd multihdb
 multilayer31: omp31
 
 # Double-precision builds, separate binary names (*_dbl).
@@ -51,6 +52,7 @@ multilayer-double:
 	cd "$(MULTI_DIR)"  && $(CC) $(CFLAGS) -DRNN_USE_DOUBLE RNN_main_multilayer.c RNN_seq_multilayer.c RNN_dataset.c -o rnn_multilayer_dbl $(LDLIBS)
 	cd "$(MPAR_DIR)"   && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_parallel_multilayer.c RNN_seq_parallel_multilayer.c RNN_dataset.c -o rnn_parallel_multilayer_dbl $(LDLIBS)
 	cd "$(MHD_DIR)" && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_hiddendim_multilayer.c RNN_seq_hiddendim_multilayer.c RNN_dataset.c -o rnn_hiddendim_multilayer_dbl $(LDLIBS)
+	cd "$(MTEMP_DIR)"  && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_temporal_multilayer.c RNN_seq_temporal_multilayer.c RNN_dataset.c -o rnn_temporal_multilayer_dbl $(LDLIBS)
 	cd "$(MHDB_DIR)"    && $(CC) $(CFLAGS) $(OMPFLAG) -DRNN_USE_DOUBLE RNN_main_hiddendim_batch.c RNN_seq_hiddendim_batch.c RNN_dataset.c -o rnn_hiddendim_batch_dbl $(LDLIBS)
 
 # Per-sequence hidden-dim (report App. B). OpenMP 4.5 for array-section reductions.
@@ -63,6 +65,11 @@ multihd:
 multihdb:
 	@echo "==> MultilayerHiddenDimBatch (OpenMP, Hidden-Dimension Batch)"
 	cd "$(MHDB_DIR)" && $(CC) $(CFLAGS) $(OMPFLAG) RNN_main_hiddendim_batch.c RNN_seq_hiddendim_batch.c RNN_dataset.c -o rnn_hiddendim_batch $(LDLIBS)
+
+# Temporal: each stage owns a timestep range for all L layers. Barriers only.
+multitemporal:
+	@echo "==> MultilayerTemporal (OpenMP, temporal pipeline)"
+	cd "$(MTEMP_DIR)" && $(CC) $(CFLAGS) $(OMPFLAG) RNN_main_temporal_multilayer.c RNN_seq_temporal_multilayer.c RNN_dataset.c -o rnn_temporal_multilayer $(LDLIBS)
 
 # Batch: private gradient copy per thread, one ordered merge per mini-batch.
 multipar:
@@ -99,7 +106,8 @@ clean:
 	rm -f "$(MULTI_DIR)/rnn_multilayer" "$(MULTI_DIR)/gradcheck" \
 	      "$(MPAR_DIR)/rnn_parallel_multilayer" \
 	      "$(MHD_DIR)/rnn_hiddendim_multilayer" \
+	      "$(MTEMP_DIR)/rnn_temporal_multilayer" \
 	      "$(MHDB_DIR)/rnn_hiddendim_batch" \
 	      "$(MULTI_DIR)/rnn_multilayer_dbl" "$(MPAR_DIR)/rnn_parallel_multilayer_dbl" \
-	      "$(MHD_DIR)/rnn_hiddendim_multilayer_dbl" \
+	      "$(MHD_DIR)/rnn_hiddendim_multilayer_dbl" "$(MTEMP_DIR)/rnn_temporal_multilayer_dbl" \
 	      "$(MHDB_DIR)/rnn_hiddendim_batch_dbl"

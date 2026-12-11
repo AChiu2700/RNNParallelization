@@ -2,13 +2,14 @@
 
 A vanilla (Elman) RNN written from scratch in C, with a hand-written forward pass and
 backpropagation through time (BPTT) and no ML library, trained for binary network-intrusion
-detection (benign 0 / attack 1). The same model is parallelized with OpenMP, so the
+detection (benign 0 / attack 1). The same model is parallelized with OpenMP in three ways, so the
 only difference between runs is which part of the RNN the threads split.
 
 | Folder | Strategy | What the threads split |
 |---|---|---|
 | `MultilayerRNN/` | serial baseline | nothing |
 | `MultilayerParallel/` | batch partitioning | whole sequences of the mini-batch |
+| `MultilayerTemporal/` | temporal partitioning | blocks of timesteps (pipeline stages) |
 | `MultilayerHiddenDimBatch/` | Hidden-Dimension Batch partitioning | hidden units, whole mini-batch per barrier |
 | `MultilayerHiddenDim/` | hidden-dimension, per sequence (first version) | hidden units, one sequence per barrier |
 
@@ -20,7 +21,7 @@ partitioning trains weights byte-identical to serial at every thread count.
 
 ```bash
 make check       # compiler, OpenMP level, core layout
-make             # all four programs
+make             # all five programs
 make omp31       # OpenMP 3.1 hosts (skips the per-sequence hidden-dim program)
 make gradcheck   # finite-difference check of every BPTT gradient, L = 1..4
 ```
